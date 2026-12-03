@@ -270,6 +270,7 @@ cd BibliotecaEF
 | Paquet | Per a què serveix | Versió |
 |---|---|---|
 | `Pomelo.EntityFrameworkCore.MySql` | Proveïdor MySQL (porta EF Core com a dependència) | **9.0.0** |
+| `MySqlConnector` | Connector de baix nivell que fa servir Pomelo. El referenciem explícitament per corregir una vulnerabilitat (vegeu la nota) | **2.6.1** o superior |
 | `Microsoft.EntityFrameworkCore.Design` | Necessari per a les eines de *scaffolding* i migracions | **9.0.x** |
 | `Microsoft.Extensions.Configuration.Json` | Llegir la cadena de connexió d'un `appsettings.json` | 9.0.x |
 | `Microsoft.EntityFrameworkCore.Tools` | *Només* si useu la Consola del Gestor de Paquets de Visual Studio | 9.0.x |
@@ -289,6 +290,10 @@ La manera més segura d'evitar barrejar versions és **editar el `.csproj` direc
   <ItemGroup>
     <!-- Proveïdor MySQL. Arrossega EF Core 9 -->
     <PackageReference Include="Pomelo.EntityFrameworkCore.MySql" Version="9.0.0" />
+
+    <!-- Dependència transitiva de Pomelo, referenciada explícitament per pujar-la
+         a una versió sense la vulnerabilitat GHSA-473q-m89c-ghf8 (afecta < 2.6.1) -->
+    <PackageReference Include="MySqlConnector" Version="2.6.1" />
 
     <!-- Eines de disseny (scaffold / migracions). Ha de ser 9.0.x, MAI 10.x -->
     <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="9.0.*">
@@ -311,6 +316,10 @@ La manera més segura d'evitar barrejar versions és **editar el `.csproj` direc
 ```bash
 dotnet restore
 ```
+
+> 🔒 **Per què referenciem `MySqlConnector` si ja el porta Pomelo?** Pomelo 9.0.0 només exigeix MySqlConnector **2.4.0 o superior**, i NuGet instal·la la mínima: la 2.4.0. Aquesta versió té una vulnerabilitat de gravetat moderada ([GHSA-473q-m89c-ghf8](https://github.com/advisories/GHSA-473q-m89c-ghf8)), i Visual Studio mostra l'avís. Si afegim el paquet directament amb una versió corregida, NuGet fa servir aquesta en lloc de la transitiva. És la manera estàndard de corregir una dependència transitiva sense canviar res més del projecte.
+>
+> Per veure quines dependències tenen vulnerabilitats conegudes: `dotnet list package --vulnerable --include-transitive`.
 
 > 💡 `9.0.*` vol dir "la darrera 9.0.x". És còmode, però dos alumnes que restaurin en dies diferents poden tenir versions de pegat diferents. Si voleu reproductibilitat exacta, poseu una versió concreta (la que mostri el Gestor de NuGet com a darrera 9.0.x).
 >
@@ -353,14 +362,9 @@ A **Database First** la BD ja existeix (l'ha dissenyat un DBA, o és d'una aplic
 
 Des de la carpeta del projecte:
 
-```bash
-dotnet ef dbcontext scaffold \
-  "Server=localhost;Port=3306;Database=biblioteca;User ID=biblio_app;Password=biblio_pwd;" \
-  Pomelo.EntityFrameworkCore.MySql \
-  --output-dir Models \
-  --context-dir Data \
-  --context BibliotecaContext \
-  --no-onconfiguring
+```ps
+dotnet ef dbcontext scaffold  "Server=localhost;Port=3306;Database=biblioteca;User ID=biblio_app;Password=biblio_pwd;"  Pomelo.EntityFrameworkCore.MySql    --output-dir Models  --context-dir Data  --context BibliotecaContext  --no-onconfiguring
+
 ```
 
 (A Windows amb `cmd`, poseu-ho tot en una sola línia o substituïu `\` per `^`.)
@@ -451,7 +455,7 @@ Observacions per comentar a classe:
 // Data/BibliotecaContext.cs
 public partial class BibliotecaContext : DbContext
 {
-    public BibliotecaContext() { }
+    // Amb --no-onconfiguring NOMÉS es genera aquest constructor (el sense paràmetres l'afegirem nosaltres a §5.3)
     public BibliotecaContext(DbContextOptions<BibliotecaContext> options) : base(options) { }
 
     public virtual DbSet<Autor> Autors { get; set; }
@@ -507,6 +511,7 @@ Les classes generades són `partial`. **No editeu mai els fitxers generats**: si
 ```csharp
 // Data/BibliotecaContext.Config.cs   ← fitxer NOU, escrit per nosaltres
 using Microsoft.EntityFrameworkCore;
+using System.Diagnostics;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 
@@ -514,6 +519,10 @@ namespace BibliotecaEF.Data;
 
 public partial class BibliotecaContext
 {
+    // Constructor sense paràmetres. El scaffold amb --no-onconfiguring no el genera,
+    // i el necessitem per poder fer "new BibliotecaContext()".
+    public BibliotecaContext() { }
+
     // Es llegeix una sola vegada, la primera que es necessita
     private static readonly Lazy<IConfiguration> Config = new(() =>
         new ConfigurationBuilder()
@@ -535,10 +544,17 @@ public partial class BibliotecaContext
         optionsBuilder.UseMySql(cadena, VersioMySql);
 
         // Mostra per consola el SQL que genera EF. MOLT útil per aprendre.
-        if (Config.Value.GetValue<bool>("MostrarSql"))
+        // (L'indexador retorna el valor com a string; GetValue<bool> necessitaria
+        //  el paquet Microsoft.Extensions.Configuration.Binder.)
+        bool mostrarSql = bool.TryParse(Config.Value["MostrarSql"], out bool valor) && valor;
+        if (mostrarSql)
         {
             optionsBuilder
-                .LogTo(Console.WriteLine, LogLevel.Information)
+                .LogTo(missatge =>
+                {
+                    Console.WriteLine(missatge);   // aplicacions de consola
+                    Debug.WriteLine(missatge);     // finestra "Sortida" de Visual Studio (WPF), en mode Debug
+                }, LogLevel.Information)
                 .EnableSensitiveDataLogging();   // mostra també els valors dels paràmetres (només en desenvolupament!)
         }
     }
@@ -546,6 +562,10 @@ public partial class BibliotecaContext
 ```
 
 Ara ja podem crear un context amb un simple `new BibliotecaContext()`.
+
+> 💡 **On surt el SQL?** En una aplicació de consola, a la mateixa consola. En una aplicació **WPF** no hi ha consola i `Console.WriteLine` no es veu enlloc: el SQL surt a la finestra **Sortida** (*Output*) de Visual Studio, amb l'opció "Mostrar la salida de: Depurar", sempre que executeu en mode *Debug* amb el depurador (F5).
+
+> ⚠️ Si el compilador diu que `BibliotecaContext` no té cap constructor sense paràmetres, és que falta el `public BibliotecaContext() { }` d'aquest fitxer. Amb `--no-onconfiguring`, el scaffold només genera el constructor que rep `DbContextOptions`.
 
 ### 5.4 Primera prova
 
@@ -729,6 +749,7 @@ Tres coses a fixar-se'n:
 
 - **`try`/`catch` sempre dins d'un `async void`.** Una excepció que surti d'un `async void` no la pot capturar ningú des de fora, i **tanca l'aplicació**.
 - **Desactivar el botó mentre treballa.** Amb `await` la finestra continua responent, i l'usuari pot tornar a clicar. Desactivar el botó evita operacions duplicades.
+- **El SQL que genera EF el veureu a la finestra *Sortida* de Visual Studio** (no hi ha consola en WPF), si `MostrarSql` és `true` (§5.3).
 - **El codi que hi ha després de l'`await` s'executa al fil de la UI**, i per tant es poden actualitzar els controls directament. No cal `Dispatcher`.
 
 ### 6.5 I amb MVVM (CommunityToolkit.Mvvm)?
@@ -820,9 +841,10 @@ public static class Lectura
             .Select(l => new { l.Titol, l.AnyPublicacio })
             .ToListAsync();
 
-        // 7. Existeix? / Quants?
-        bool hiHaFantasia = await db.Llibres.AnyAsync(l => l.Genere == "Fantasia");
-        int disponibles   = await db.Llibres.SumAsync(l => l.ExemplarsDisponibles);
+        // 7. Existeix (EXISTS)? Quants (COUNT)? Suma (SUM)?
+        bool hiHaFantasia  = await db.Llibres.AnyAsync(l => l.Genere == "Fantasia");      // true / false
+        int  numFantasia   = await db.Llibres.CountAsync(l => l.Genere == "Fantasia");    // nombre de files: 3 títols
+        int  disponibles   = await db.Llibres.SumAsync(l => l.ExemplarsDisponibles);      // suma d'una columna: total d'exemplars
 
         // 8. Paginació (LIMIT / OFFSET)
         var pagina2 = await db.Llibres.OrderBy(l => l.Id).Skip(3).Take(3).ToListAsync();
